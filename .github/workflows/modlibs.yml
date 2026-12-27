@@ -1,0 +1,176 @@
+name: modlibs
+run-name: modlibs ${{ inputs.build || vars.STORE_BUILD }}
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: The full APK source commit to build mods for
+        required: true
+        type: string
+      profile:
+        description: Cargo profile used by the APK and libraries
+        required: true
+        type: choice
+        options: [fast, quick]
+        default: fast
+permissions:
+  contents: read
+concurrency:
+  group: modlibs-${{ inputs.build || vars.STORE_BUILD }}
+  cancel-in-progress: false
+jobs:
+  base:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      BUILD: ${{ inputs.build || vars.STORE_BUILD }}
+      PROFILE: ${{ inputs.profile || vars.STORE_PROFILE || 'fast' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ferxal/FerxStarling
+          ref: ${{ env.BUILD }}
+          path: starling
+          token: ${{ secrets.FERXSTARLING_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate inputs
+        run: |
+          [[ "$BUILD" =~ ^[0-9a-f]{40}$ ]]
+          test "$(find mods -maxdepth 1 -type f -name '*.smod' | wc -l)" -eq 48
+          python3 -m py_compile scripts/build_smods.py
+          python3 -m py_compile scripts/build_smods.py
+      - name: The Android tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev llvm-dev pkg-config zlib1g-dev
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$HOME/android" \
+            --install "ndk;28.2.13676358" "build-tools;35.0.0" "platforms;android-36" | tail -3
+          echo "ANDROID_HOME=$HOME/android" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$HOME/android/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Install Rust and Android tools
+        run: |
+          bash starling/tools/ci/rustup_install.sh --profile minimal --component rust-src --target aarch64-linux-android
+          cargo install cargo-ndk --version 3.5.4 --locked
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Stage and prepare the game's dylibs
+        run: |
+          cd starling
+          staged=$(python3 tools/prebuilt_game.py stage "$RUNNER_TEMP/staging" --widen | tail -1)
+          rsync -a --delete --exclude .git --exclude target "$staged/" ./
+          python3 tools/android_widen.py .
+          mv "$RUNNER_TEMP/staging/stage-in" .unstaged
+          rm -rf "$RUNNER_TEMP/staging"
+          CARGO_TARGET_DIR=target/host-tools cargo build -q --release -p sunrise-native-build --bin sunrise-android-patch
+          SUNRISE_ANDROID_PATCH_HOME=$PWD/.android-patch-home target/host-tools/release/sunrise-android-patch --tool
+          python3 tools/android_native_sdk.py prepare
+          SUNRISE_GAME_BUILD_ID="$BUILD" RUSTFLAGS='-C prefer-dynamic' python3 packaging/android/build_apk.py \
+            --abi arm64-v8a --profile "$PROFILE" --library-only
+      - uses: actions/cache/save@v4
+        with:
+          key: modlibs-${{ inputs.build || vars.STORE_BUILD }}-${{ inputs.profile || vars.STORE_PROFILE || 'fast' }}
+          path: |
+            starling/.git
+            starling/target
+            starling/.android-patch-home
+            ~/.cargo
+            ~/.rustup
+            ~/android
+  build:
+    needs: base
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    timeout-minutes: 180
+    env:
+      BUILD: ${{ inputs.build || vars.STORE_BUILD }}
+      PROFILE: ${{ inputs.profile || vars.STORE_PROFILE || 'fast' }}
+      ABI: arm64-v8a
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ferxal/FerxStarling
+          ref: ${{ env.BUILD }}
+          path: starling
+          token: ${{ secrets.FERXSTARLING_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/cache/restore@v4
+        with:
+          key: modlibs-${{ inputs.build || vars.STORE_BUILD }}-${{ inputs.profile || vars.STORE_PROFILE || 'fast' }}
+          fail-on-cache-miss: true
+          path: |
+            starling/.git
+            starling/target
+            starling/.android-patch-home
+            ~/.cargo
+            ~/.rustup
+            ~/android
+      - name: Recreate staged build manifests
+        run: |
+          cd starling
+          staged=$(python3 tools/prebuilt_game.py stage "$RUNNER_TEMP/staging" --widen | tail -1)
+          rsync -a --delete --exclude .git --exclude target "$staged/" ./
+          python3 tools/android_widen.py .
+          mv "$RUNNER_TEMP/staging/stage-in" .unstaged
+          rm -rf "$RUNNER_TEMP/staging"
+          python3 tools/android_native_sdk.py prepare
+          echo "SUNRISE_UNSTAGED_SOURCE=$PWD/.unstaged" >> "$GITHUB_ENV"
+          echo "SUNRISE_ANDROID_PATCH=$PWD/target/host-tools/release/sunrise-android-patch" >> "$GITHUB_ENV"
+          echo "SUNRISE_ANDROID_PATCH_HOME=$PWD/.android-patch-home" >> "$GITHUB_ENV"
+          echo "SUNRISE_GAME_BUILD_ID=$BUILD" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C prefer-dynamic" >> "$GITHUB_ENV"
+      - name: Build this mod shard; record each failure and continue
+        run: python3 scripts/build_smods.py "$BUILD" "$GITHUB_WORKSPACE/starling" "$GITHUB_WORKSPACE/mods" "$RUNNER_TEMP/result" "$PROFILE" "$ABI" "${{ matrix.shard }}" 8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modlibs-result-${{ matrix.shard }}
+          path: ${{ runner.temp }}/result/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    if: always() && needs.build.result != 'skipped'
+    concurrency:
+      group: store-${{ inputs.build || vars.STORE_BUILD }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      BUILD: ${{ inputs.build || vars.STORE_BUILD }}
+      ABI: arm64-v8a
+      PROFILE: ${{ inputs.profile || vars.STORE_PROFILE || 'fast' }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: modlibs-result-*
+          path: result/
+          merge-multiple: true
+      - name: Publish libraries, index, and build registration
+        run: |
+          python3 scripts/store.py publish result
+          python3 scripts/store.py index
+          python3 scripts/store.py register
