@@ -43,8 +43,8 @@ jobs:
         run: |
           [[ "$BUILD" =~ ^[0-9a-f]{40}$ ]]
           test "$(find mods -maxdepth 1 -type f -name '*.smod' | wc -l)" -eq 48
-          python3 -m py_compile scripts/build_smods.py
-          python3 -m py_compile scripts/build_smods.py
+          python3 -m py_compile scripts/build_smods.py scripts/native_dependencies.py
+          python3 -m unittest discover -s scripts -p 'test_native_dependencies.py'
       - name: The Android tools
         run: |
           sudo apt-get update
